@@ -2,6 +2,10 @@ use core::panic;
 use std::{
     marker::PhantomData,
     ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -14,7 +18,10 @@ use bevy::{
     },
 };
 use bytemuck::{AnyBitPattern, NoUninit, bytes_of, cast_slice, from_bytes};
-use wgpu::{BindGroupEntry, CommandEncoder, CommandEncoderDescriptor, ComputePassDescriptor};
+use wgpu::{
+    BindGroupEntry, CommandEncoder, CommandEncoderDescriptor, ComputePassDescriptor,
+    SubmissionIndex,
+};
 
 use crate::{
     error::{Error, Result},
@@ -73,7 +80,11 @@ pub struct AppComputeWorker<W: ComputeWorker> {
     steps: Vec<Step>,
     command_encoder: Option<CommandEncoder>,
     run_mode: RunMode,
-    submission_queue_processed: bool,
+    /// GPU callbacks still to come for the current submission: one for the submitted work, and one
+    /// per staging buffer being mapped. The work is finished once this reaches 0.
+    pending_callbacks: Arc<AtomicUsize>,
+    /// The current submission, for waiting on it alone when polling synchronously.
+    submission: Option<SubmissionIndex>,
     /// Maximum duration the compute shader will run asyncronously before being set to synchronous.
     ///
     /// 0 seconds means the shader will immediately be polled synchronously. None emeans the shader will only run asynchronously.
@@ -109,7 +120,8 @@ impl<W: ComputeWorker> From<&AppComputeWorkerBuilder<'_, W>> for AppComputeWorke
             run_mode: builder.run_mode,
             _phantom: PhantomData,
             maximum_async_time: builder.maximum_async_time,
-            submission_queue_processed: false,
+            pending_callbacks: Arc::new(AtomicUsize::new(0)),
+            submission: None,
         }
     }
 }
@@ -223,10 +235,12 @@ impl<W: ComputeWorker> AppComputeWorker<W> {
         for (_, staging_buffer) in self.staging_buffers.iter_mut() {
             let read_buffer_slice = staging_buffer.buffer.slice(..);
 
-            read_buffer_slice.map_async(wgpu::MapMode::Read, |result| {
+            let pending = self.pending_callbacks.clone();
+            read_buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
                 if let Some(err) = result.err() {
                     panic!("{}", err.to_string());
                 }
+                pending.fetch_sub(1, Ordering::AcqRel);
             });
         }
         self
@@ -327,19 +341,35 @@ impl<W: ComputeWorker> AppComputeWorker<W> {
 
     fn submit(&mut self) -> &mut Self {
         let encoder = self.command_encoder.take().unwrap();
-        self.render_queue.submit(Some(encoder.finish()));
+        // Set before submitting, so no callback can run first. The staging buffers are mapped
+        // right after this (see `run`).
+        self.pending_callbacks
+            .store(self.staging_buffers.len() + 1, Ordering::Release);
+        self.submission = Some(self.render_queue.submit(Some(encoder.finish())));
+        let pending = self.pending_callbacks.clone();
+        self.render_queue.on_submitted_work_done(move || {
+            pending.fetch_sub(1, Ordering::AcqRel);
+        });
         self.state = WorkerState::Working {
             start_time: SystemTime::now(),
         };
         self
     }
 
+    /// Whether the current submission's work is done and its staging buffers are mapped.
+    ///
+    /// This only waits for this worker's own submission, using wgpu's callbacks, so other GPU work
+    /// (like rendering, which submits every frame) doesn't delay it.
     #[inline]
     fn poll(&mut self) -> bool {
         let WorkerState::Working { start_time } = self.state else {
             // We will always be in this state at this point
             panic!("Called AppComputeWorker::poll() without being in the Working state!");
         };
+
+        if self.pending_callbacks.load(Ordering::Acquire) == 0 {
+            return true;
+        }
 
         let is_async = self
             .maximum_async_time
@@ -351,43 +381,20 @@ impl<W: ComputeWorker> AppComputeWorker<W> {
             })
             .unwrap_or(true);
 
-        if is_async {
-            match self
-                .render_device
-                .wgpu_device()
-                .poll(wgpu::PollType::Poll)
-                .unwrap()
-            {
-                // The first few times the poll occurs the queue will be empty, because wgpu hasn't started anything yet.
-                // We need to wait until `PollStatus::Poll`, which means wgpu has started to process our data.
-                // Then, the next time the queue is empty (`PollStatus::QueueEmpty`), wgpu has finished processing the data and we are done.
-                wgpu::PollStatus::QueueEmpty => {
-                    let res = self.submission_queue_processed;
-                    self.submission_queue_processed = false;
-                    res
-                }
-                wgpu::PollStatus::Poll => {
-                    self.submission_queue_processed = true;
-                    false
-                }
-                wgpu::PollStatus::WaitSucceeded => unreachable!(),
-            }
+        let poll_type = if is_async {
+            wgpu::PollType::Poll
         } else {
-            let Ok(poll_status) = self.render_device.wgpu_device().poll(wgpu::PollType::Wait {
-                submission_index: None,
+            wgpu::PollType::Wait {
+                submission_index: self.submission.clone(),
                 // Should this be user-specified? This will currently wait indefinitely
                 timeout: None,
-            }) else {
-                // Error can be returned in case of timeout - returning `false` will cause a retry next frame.
-                return false;
-            };
-
-            match poll_status {
-                wgpu::PollStatus::QueueEmpty => true,
-                wgpu::PollStatus::WaitSucceeded => false,
-                wgpu::PollStatus::Poll => unreachable!(),
             }
-        }
+        };
+        // Runs whichever callbacks are ready. An error (such as a timeout) just means trying again
+        // next frame.
+        let _ = self.render_device.wgpu_device().poll(poll_type);
+
+        self.pending_callbacks.load(Ordering::Acquire) == 0
     }
 
     /// Check if the worker is ready to be read from.
